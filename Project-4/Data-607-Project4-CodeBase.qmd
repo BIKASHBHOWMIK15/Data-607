@@ -1,0 +1,550 @@
+---
+title: "Data-607- Project 4 – Document Classification of Spam and Ham Emails: Codebase"
+author: "Bikash Bhowmik"
+date: "05-Dec-2026"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: false
+editor: visual
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+# Introduction
+
+This project implements a supervised document classification workflow using the SpamAssassin Public Mail Corpus. The goal is to classify email documents as spam or ham using labeled training documents and evaluate the model on withheld test documents.
+
+The workflow includes reading raw email files, creating a document-level dataset, cleaning and tokenizing text, exploring word frequencies and TF-IDF, building document-term features, training a Naive Bayes classifier, evaluating predictions, and visualizing results.
+
+# Load Required Packages
+
+```{r}
+library(tidyverse)
+library(tidytext)
+library(stringr)
+library(readr)
+library(purrr)
+library(fs)
+library(e1071)
+library(caret)
+```
+
+# Define Project Paths
+
+I have extracted 2 files 20030228_easy_ham.tar.bz2 and 20030228_spam.tar.bz2. The raw email files are expected in `D:/Cuny_sps/Data-607/Project-4/`, and processed outputs will be saved in `D:/Cuny_sps/Data-607/Project-4/processed/`.
+
+```{r}
+ham_dir <- "D:/Cuny_sps/Data-607/Project-4/easy_ham"
+spam_dir <- "D:/Cuny_sps/Data-607/Project-4/spam"
+processed_dir <- "D:/Cuny_sps/Data-607/Project-4/processed"
+```
+
+# Validate Folder Structure
+
+```{r}
+dir.exists(ham_dir)
+dir.exists(spam_dir)
+
+if (!dir.exists(ham_dir)) {
+  stop("The ham folder was not found. Please check the path: ", ham_dir)
+}
+if (!dir.exists(spam_dir)) {
+  stop("The spam folder was not found. Please check the path: ", spam_dir)
+}
+if (!dir.exists(processed_dir)) {
+  dir.create(processed_dir, recursive = TRUE)
+}
+```
+
+# Read Raw Email File Paths
+
+Each file represents one email. Its class is determined by the folder in which it is stored.
+
+```{r}
+ham_files <- dir_ls(ham_dir, type = "file")
+spam_files <- dir_ls(spam_dir, type = "file")
+
+length(ham_files)
+length(spam_files)
+```
+
+# Create a Safe Email Reading Function
+
+Some emails may contain unusual characters or encoding issues. This function reads each file and combines its lines into one string. If a file cannot be read, it returns `NA`.
+
+```{r}
+read_email_safe <- function(path) {
+  tryCatch(
+    {
+      read_lines(
+        path,
+        locale = locale(encoding = "Latin1"),
+        progress = FALSE
+      ) |>
+        paste(collapse = " ")
+    },
+    error = function(e) NA_character_
+  )
+}
+```
+
+# Build the Document-Level Dataset
+
+The ham and spam files are converted into labeled datasets and combined. Each row represents one email.
+
+```{r}
+ham_emails <- tibble(
+  doc_id = paste0("ham_", seq_along(ham_files)),
+  label = "ham",
+  file_path = as.character(ham_files),
+  text = map_chr(ham_files, read_email_safe)
+)
+
+spam_emails <- tibble(
+  doc_id = paste0("spam_", seq_along(spam_files)),
+  label = "spam",
+  file_path = as.character(spam_files),
+  text = map_chr(spam_files, read_email_safe)
+)
+
+emails <- bind_rows(ham_emails, spam_emails) |>
+  mutate(
+    label = factor(label, levels = c("ham", "spam")),
+    text = str_squish(text)
+  ) |>
+  filter(
+    !is.na(text),
+    text != "",
+    !str_detect(file_path, "cmds$")
+  )
+
+glimpse(emails)
+```
+
+# Validate the Document-Level Dataset
+
+```{r}
+emails |> count(label)
+
+validation_summary <- emails |>
+  summarize(
+    total_documents = n(),
+    missing_labels = sum(is.na(label)),
+    missing_text = sum(is.na(text)),
+    empty_text = sum(str_trim(text) == "", na.rm = TRUE)
+  )
+
+validation_summary
+
+if (validation_summary$missing_text > 0) {
+  warning("Some email files could not be read and produced missing text.")
+}
+if (validation_summary$empty_text > 0) {
+  warning("Some email files appear to have empty text.")
+}
+```
+
+# Save the Processed Document-Level Dataset
+
+```{r}
+emails_clean_export <- emails |>
+  mutate(text = str_squish(text))
+
+write_csv(
+  emails_clean_export,
+  file.path(processed_dir, "spam_ham_emails.csv")
+)
+```
+
+# Initial Class Distribution
+
+```{r}
+emails |>
+  count(label) |>
+  ggplot(aes(x = label, y = n)) +
+  geom_col() +
+  labs(
+    title = "Class Distribution of Spam and Ham Emails",
+    x = "Email Class",
+    y = "Number of Documents"
+  ) +
+  theme_minimal()
+```
+
+# Text Cleaning and Tokenization
+
+Emails are tokenized into individual words. Common stop words are removed, and only alphabetic words with at least three characters are retained.
+
+```{r}
+data("stop_words")
+
+email_tokens <- emails |>
+  select(doc_id, label, text) |>
+  unnest_tokens(word, text) |>
+  anti_join(stop_words, by = "word") |>
+  filter(
+    str_detect(word, "^[a-z]+$"),
+    str_length(word) >= 3
+  )
+
+glimpse(email_tokens)
+```
+
+# Validate the Tokenized Dataset
+
+```{r}
+email_tokens |> count(label)
+
+email_tokens |>
+  summarize(
+    total_tokens = n(),
+    unique_words = n_distinct(word),
+    documents_with_tokens = n_distinct(doc_id)
+  )
+```
+
+# Most Common Words by Class
+
+```{r}
+top_words <- email_tokens |>
+  count(label, word, sort = TRUE) |>
+  group_by(label) |>
+  slice_max(n, n = 15, with_ties = FALSE) |>
+  ungroup()
+
+top_words
+```
+
+# Top Word Frequency Visualization
+
+```{r}
+top_words |>
+  mutate(word = reorder_within(word, n, label)) |>
+  ggplot(aes(x = word, y = n)) +
+  geom_col() +
+  coord_flip() +
+  facet_wrap(~ label, scales = "free_y") +
+  scale_x_reordered() +
+  labs(
+    title = "Most Common Words in Spam and Ham Emails",
+    x = "Word",
+    y = "Frequency"
+  ) +
+  theme_minimal()
+```
+
+# TF-IDF Feature Exploration
+
+TF-IDF is calculated using the email class as the document group to identify words that are distinctive within each class.
+
+```{r}
+tfidf_by_class <- email_tokens |>
+  count(label, word, sort = TRUE) |>
+  bind_tf_idf(word, label, n) |>
+  arrange(desc(tf_idf))
+
+tfidf_by_class |>
+  group_by(label) |>
+  slice_max(tf_idf, n = 15, with_ties = FALSE) |>
+  ungroup()
+```
+
+# TF-IDF Visualization
+
+```{r}
+tfidf_by_class |>
+  group_by(label) |>
+  slice_max(tf_idf, n = 15, with_ties = FALSE) |>
+  ungroup() |>
+  mutate(word = reorder_within(word, tf_idf, label)) |>
+  ggplot(aes(x = word, y = tf_idf)) +
+  geom_col() +
+  coord_flip() +
+  facet_wrap(~ label, scales = "free_y") +
+  scale_x_reordered() +
+  labs(
+    title = "Distinctive Terms by Email Class Using TF-IDF",
+    x = "Word",
+    y = "TF-IDF"
+  ) +
+  theme_minimal()
+```
+
+Because the corpus contains raw email files, some frequent and distinctive terms may come from email headers, mailing-list metadata, or HTML formatting. These terms are part of the documents seen by the classifier, but should be interpreted as document-level signals rather than only message-body language.
+
+# Save Token-Level Feature Output
+
+```{r}
+write_csv(
+  tfidf_by_class,
+  file.path(processed_dir, "spam_ham_features.csv")
+)
+```
+
+# Train/Test Split
+
+The dataset is divided into training and testing sets using a stratified split. Approximately 80% of the emails are used for training and 20% for testing.
+
+```{r}
+set.seed(607)
+
+train_index <- createDataPartition(
+  emails$label,
+  p = 0.80,
+  list = FALSE
+)
+
+email_train <- emails[train_index, ]
+email_test <- emails[-train_index, ]
+
+email_train |> count(label)
+email_test |> count(label)
+```
+
+# Create Document-Term Matrix Features
+
+The vocabulary is selected from the training data only, preventing information from the test documents from influencing feature selection. The 750 most frequent terms within each training class are considered, and the resulting terms are combined into one vocabulary.
+
+```{r}
+train_tokens <- email_tokens |>
+  filter(doc_id %in% email_train$doc_id)
+
+top_model_terms <- train_tokens |>
+  count(label, word, sort = TRUE) |>
+  group_by(label) |>
+  slice_max(n, n = 750, with_ties = FALSE) |>
+  ungroup() |>
+  distinct(word) |>
+  pull(word)
+
+length(top_model_terms)
+```
+
+The selected vocabulary is used to create a document-term table. Each row represents an email, and each word column contains its count in that email.
+
+```{r}
+model_tokens <- email_tokens |>
+  filter(word %in% top_model_terms) |>
+  count(doc_id, word, name = "count")
+
+dtm <- model_tokens |>
+  pivot_wider(
+    names_from = word,
+    values_from = count,
+    values_fill = 0
+  )
+
+dtm <- emails |>
+  select(doc_id, label) |>
+  left_join(dtm, by = "doc_id") |>
+  mutate(
+    across(where(is.numeric), ~ replace_na(.x, 0))
+  )
+
+dtm_summary <- tibble(
+  documents = nrow(dtm),
+  total_columns = ncol(dtm),
+  feature_columns = ncol(dtm) - 2
+)
+
+dtm_summary
+```
+
+# Create Training and Testing Matrices
+
+For modeling, word counts are converted to binary word-presence features. Each term is represented as present or absent. The rows are explicitly aligned with the corresponding email IDs.
+
+```{r}
+train_dtm <- dtm |>
+  filter(doc_id %in% email_train$doc_id) |>
+  slice(match(email_train$doc_id, doc_id))
+
+test_dtm <- dtm |>
+  filter(doc_id %in% email_test$doc_id) |>
+  slice(match(email_test$doc_id, doc_id))
+
+train_labels <- train_dtm$label
+test_labels <- test_dtm$label
+
+train_x <- train_dtm |>
+  select(-doc_id, -label) |>
+  mutate(
+    across(
+      everything(),
+      ~ factor(if_else(.x > 0, "yes", "no"),
+               levels = c("no", "yes"))
+    )
+  )
+
+test_x <- test_dtm |>
+  select(-doc_id, -label) |>
+  mutate(
+    across(
+      everything(),
+      ~ factor(if_else(.x > 0, "yes", "no"),
+               levels = c("no", "yes"))
+    )
+  )
+
+dim(train_x)
+dim(test_x)
+```
+
+# Train the Naive Bayes Classifier
+
+A Naive Bayes classifier is trained using the binary word-presence features. Laplace smoothing helps handle terms that may not appear in one of the classes.
+
+```{r}
+nb_model <- naiveBayes(
+  x = train_x,
+  y = train_labels,
+  laplace = 1
+)
+
+model_summary <- tibble(
+  model_type = "Naive Bayes",
+  feature_type = "Binary word-presence",
+  training_documents = nrow(train_x),
+  testing_documents = nrow(test_x),
+  laplace_smoothing = 1
+)
+
+model_summary
+```
+
+# Generate Predictions
+
+The trained classifier predicts the labels of the withheld testing documents.
+
+```{r}
+nb_pred <- predict(nb_model, newdata = test_x)
+
+prediction_results <- tibble(
+  doc_id = email_test$doc_id,
+  label = test_labels,
+  predicted_label = nb_pred
+)
+
+prediction_results |> count(label, predicted_label)
+```
+
+# Evaluate Model Performance
+
+The confusion matrix compares predicted labels with actual labels. Spam is designated as the positive class.
+
+```{r}
+confusion_output <- confusionMatrix(
+  data = prediction_results$predicted_label,
+  reference = prediction_results$label,
+  positive = "spam"
+)
+
+confusion_output
+```
+
+# Confusion Matrix Table
+
+```{r}
+confusion_table <- as.data.frame(confusion_output$table)
+confusion_table
+```
+
+# Confusion Matrix Visualization
+
+The diagonal cells represent correct predictions, while the off-diagonal cells represent errors.
+
+```{r}
+confusion_table |>
+  ggplot(aes(x = Reference, y = Prediction, fill = Freq)) +
+  geom_tile() +
+  geom_text(aes(label = Freq), size = 5) +
+  labs(
+    title = "Confusion Matrix for Spam and Ham Classification",
+    x = "True Class",
+    y = "Predicted Class"
+  ) +
+  theme_minimal()
+```
+
+# Metric Summary
+
+The model is evaluated using accuracy, spam recall, specificity, and precision. These metrics provide a more complete assessment than accuracy alone.
+
+```{r}
+metric_summary <- tibble(
+  metric = c(
+    "Accuracy",
+    "Sensitivity / Spam Recall",
+    "Specificity",
+    "Precision"
+  ),
+  estimate = c(
+    confusion_output$overall["Accuracy"],
+    confusion_output$byClass["Sensitivity"],
+    confusion_output$byClass["Specificity"],
+    confusion_output$byClass["Precision"]
+  )
+) |>
+  mutate(estimate = as.numeric(estimate))
+
+metric_summary
+```
+
+# Metric Summary Visualization
+
+```{r}
+metric_summary |>
+  ggplot(aes(x = metric, y = estimate)) +
+  geom_col() +
+  coord_cartesian(ylim = c(0, 1)) +
+  labs(
+    title = "Naive Bayes Classification Metric Summary",
+    x = "Metric",
+    y = "Estimate"
+  ) +
+  theme_minimal()
+```
+
+# Save Model Predictions
+
+The prediction results are saved with the document ID, actual class, and predicted class.
+
+```{r}
+write_csv(
+  prediction_results,
+  file.path(processed_dir, "spam_ham_predictions.csv")
+)
+```
+
+# Interpretation of Model Results
+
+```{r}
+#| include: false
+cm   <- confusion_output$table
+acc  <- confusion_output$overall["Accuracy"]
+nir  <- confusion_output$overall["AccuracyNull"]
+sens <- confusion_output$byClass["Sensitivity"]
+spec <- confusion_output$byClass["Specificity"]
+prec <- confusion_output$byClass["Precision"]
+pct  <- function(x) sprintf("%.2f%%", 100 * as.numeric(x))
+```
+
+The classifier was evaluated on `r sum(cm)` withheld test emails. It correctly classified `r cm["ham", "ham"]` ham emails and `r cm["spam", "spam"]` spam emails. `r cm["spam", "ham"]` ham emails were incorrectly predicted as spam, and `r cm["ham", "spam"]` spam emails were incorrectly predicted as ham.
+
+The overall accuracy was `r pct(acc)`. However, accuracy alone is not sufficient because the dataset contains more ham emails than spam emails. A model that predicted "ham" for every email would already reach `r pct(nir)`.
+
+Spam recall was `r pct(sens)`, meaning the classifier identified that share of actual spam emails. Precision was `r pct(prec)`, meaning most emails predicted as spam were truly spam. Specificity was `r pct(spec)`, indicating that the model correctly identified nearly all legitimate ham emails.
+
+These results suggest that binary word-presence Naive Bayes is effective for this classification task. The relatively small number of false positives and false negatives indicates strong performance across both classes.
+
+# Conclusion
+
+This project demonstrates a supervised document classification workflow using the SpamAssassin Public Mail Corpus. Raw email files are transformed into a structured dataset, cleaned and tokenized, and explored using word frequencies and TF-IDF.
+
+A Naive Bayes classifier is trained using binary word-presence features and evaluated on withheld testing data. The evaluation uses a confusion matrix, accuracy, spam recall, specificity, and precision.
+
+The workflow illustrates the importance of text preprocessing, stratified sampling, training-only feature selection, and multiple evaluation metrics when developing a document classification model.
