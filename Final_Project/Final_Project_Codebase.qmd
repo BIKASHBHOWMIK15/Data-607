@@ -1,0 +1,951 @@
+---
+title: "Global Earthquake Analysis: Seismic Activity, Population Exposure, and Risk Patterns"
+subtitle: "DATA 607 — Final Project"
+author: "Bikash Bhowmik"
+date: "09-Dec-2026"
+format:
+  html:
+    toc: true
+    toc-title: "Table of Contents"
+    toc-location: left
+    toc-depth: 3
+    number-sections: true
+    number-depth: 3
+    theme: cosmo
+    embed-resources: true
+    code-fold: true
+    code-summary: "Show R code"
+    code-tools: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+# Executive Summary
+
+Earthquake risk is commonly summarized by magnitude or by the number of events recorded in a region. These measures describe seismic hazard, but they do not account for how many people may be affected. This project addresses that gap by integrating two independent data sources:
+
+-   **Seismic activity:** earthquake event records retrieved from the U.S. Geological Survey (USGS) Earthquake Catalog API in GeoJSON format.
+-   **Population exposure:** country-level population estimates from the World Bank indicator *Population, total* (`SP.POP.TOTL`).
+
+The analysis follows a reproducible data science workflow: data acquisition, cleaning and transformation, feature engineering, spatial and relational joins, exploratory and statistical analysis, and visualization. Two components extend beyond the standard course workflow: geospatial mapping (static and interactive via `leaflet`) and a custom earthquake exposure index that combines weighted seismic activity with a logarithmic population factor.
+
+**Study scope:** The analysis covers earthquakes of magnitude 4.5 or greater recorded during 2025. Country-level results include events that could be assigned to a country through the spatial join and then matched to World Bank population data.
+
+The central finding is that country rankings change materially depending on the metric used. Countries with the most earthquakes are not necessarily those with the highest population-adjusted rates or the highest exposure scores, which demonstrates that population context is essential to a meaningful interpretation of earthquake risk.
+
+**Report guide:** Sections 1–6 introduce the research and explain the data and preparation steps. Sections 7–11 present exploratory results, visualizations, mapping, and statistical analysis. Sections 12–16 summarize the findings, discuss limitations, and document reproducibility and sources.
+
+# Background and Problem Statement
+
+Magnitude quantifies the energy released by an earthquake, but it does not by itself describe the risk to people. A high-magnitude event in a sparsely populated area may affect relatively few people, while a moderate event in a densely populated country may have far greater human consequences. Assessing earthquake risk therefore requires considering both the hazard and the population exposed to it.
+
+This project is guided by the following central question:
+
+> **Which countries appear most exposed when earthquake activity is combined with population size, and does this perspective change the interpretation of earthquake risk relative to magnitude or event count alone?**
+
+## Research Questions
+
+The analysis addresses four research questions:
+
+1.  Which countries recorded the highest number of earthquakes during the study period?
+2.  Which countries exhibited the highest earthquake activity after adjusting for population size?
+3.  How can magnitude, depth, event frequency, and population be combined into an exposure-based risk ranking?
+4.  Does the custom exposure score produce a meaningfully different ranking than earthquake count alone?
+
+# Data and Sources
+
+## USGS Earthquake Catalog API
+
+Earthquake data are retrieved from the USGS Earthquake Catalog API using a GeoJSON query. Each record includes the event time, magnitude, depth, latitude, longitude, place description, tsunami flag, and significance score.
+
+To keep the scope well defined and reproducible, the study period is limited to a single calendar year (2025). Only events of magnitude 4.5 or greater are included. This threshold focuses the analysis on events that are relevant to regional exposure and reduces noise from minor events that are unevenly recorded across monitoring networks.
+
+## World Bank Population Data
+
+Population data come from the World Bank indicator *Population, total* (`SP.POP.TOTL`), which reports annual population estimates by country. The raw CSV files are version-controlled in the project's GitHub repository and loaded directly through raw GitHub URLs, so that the analysis does not depend on local file paths.
+
+## Rationale for Combining the Sources
+
+The two datasets are complementary. The USGS catalog describes *where and how strongly* the ground shook, while the World Bank data describe *how many people live* in each affected country. Combining them allows a direct comparison between hazard-only metrics (event counts and weighted activity) and exposure-adjusted metrics (rates per million people and the custom exposure score).
+
+# Methodology and Workflow
+
+The project follows a structured, reproducible workflow:
+
+1.  **Acquire** earthquake records from the USGS API and population data from the World Bank CSV files.
+2.  **Clean** event records, timestamps, magnitude and depth values, and country identifiers.
+3.  **Transform** timestamps into date fields, classify events by magnitude and depth, reshape population data from wide to long format, and select the most recent available population year.
+4.  **Join** earthquake events to country boundaries through a spatial join, then to population data by ISO-3 country code.
+5.  **Analyze** event frequency, magnitude distribution, population-adjusted rates, and custom exposure scores.
+6.  **Visualize** results with bar charts, scatterplots, and static and interactive maps.
+7.  **Interpret** the results, identify the most exposed countries, and discuss limitations.
+
+## R Environment and Packages
+
+```{r setup}
+library(tidyverse)
+library(jsonlite)
+library(lubridate)
+library(scales)
+library(sf)
+library(rnaturalearth)
+library(leaflet)
+library(broom)
+library(knitr)
+library(htmltools)
+library(viridis)
+
+options(scipen = 999)
+```
+
+# Data Acquisition
+
+## USGS Earthquake Data
+
+The query below requests all events of magnitude 4.5 or greater during the study period, ordered by time, in GeoJSON format.
+
+```{r usgs-data-acquisition}
+study_start <- "2025-01-01"
+study_end <- "2025-12-31"
+minimum_magnitude <- 4.5
+
+usgs_url <- paste0(
+  "https://earthquake.usgs.gov/fdsnws/event/1/query?",
+  "format=geojson",
+  "&starttime=", study_start,
+  "&endtime=", study_end,
+  "&minmagnitude=", minimum_magnitude,
+  "&orderby=time"
+)
+
+earthquake_json <- jsonlite::fromJSON(usgs_url, flatten = TRUE)
+
+earthquake_features <- earthquake_json$features
+
+coordinate_tbl <- tibble(
+  longitude = purrr::map_dbl(earthquake_features$geometry.coordinates, 1),
+  latitude = purrr::map_dbl(earthquake_features$geometry.coordinates, 2),
+  depth_km = purrr::map_dbl(earthquake_features$geometry.coordinates, 3)
+)
+
+earthquakes_raw <- earthquake_features %>%
+  as_tibble() %>%
+  bind_cols(coordinate_tbl) %>%
+  transmute(
+    event_id = id,
+    magnitude = properties.mag,
+    place = properties.place,
+    event_time_utc = lubridate::as_datetime(properties.time / 1000, tz = "UTC"),
+    updated_time_utc = lubridate::as_datetime(properties.updated / 1000, tz = "UTC"),
+    tsunami = properties.tsunami,
+    significance = properties.sig,
+    status = properties.status,
+    alert = properties.alert,
+    event_url = properties.url,
+    longitude,
+    latitude,
+    depth_km
+  )
+
+knitr::kable(
+  head(earthquakes_raw, 10),
+  caption = "Sample of raw earthquake events from the USGS API"
+)
+```
+
+The nested GeoJSON coordinate array was unpacked into separate longitude, latitude, and depth columns, producing a tidy dataset with one row per earthquake event.
+
+## World Bank Population Data
+
+The World Bank population file begins with four rows of metadata before the data table. These rows are skipped at import, which leaves the raw file unchanged while keeping the import step reproducible.
+
+```{r world-bank-data-acquisition}
+population_url <- "https://raw.githubusercontent.com/suffyankhan77/Final_Project-DATA-607/refs/heads/main/data/raw/API_SP.POP.TOTL_DS2_en_csv_v2_127039.csv"
+country_metadata_url <- "https://raw.githubusercontent.com/suffyankhan77/Final_Project-DATA-607/refs/heads/main/data/raw/Metadata_Country_API_SP.POP.TOTL_DS2_en_csv_v2_127039.csv"
+indicator_metadata_url <- "https://raw.githubusercontent.com/suffyankhan77/Final_Project-DATA-607/refs/heads/main/data/raw/Metadata_Indicator_API_SP.POP.TOTL_DS2_en_csv_v2_127039.csv"
+
+population_raw <- readr::read_csv(
+  population_url,
+  skip = 4,
+  show_col_types = FALSE
+) %>%
+  select(-starts_with("Unnamed"))
+
+country_metadata <- readr::read_csv(
+  country_metadata_url,
+  show_col_types = FALSE
+) %>%
+  select(-starts_with("Unnamed"))
+
+indicator_metadata <- readr::read_csv(
+  indicator_metadata_url,
+  show_col_types = FALSE
+) %>%
+  select(-starts_with("Unnamed"))
+
+knitr::kable(
+  head(population_raw, 8),
+  caption = "Sample of raw World Bank population data"
+)
+```
+
+# Preparing Data for Analysis
+
+## Earthquake Records
+
+Records with missing magnitude, coordinates, or depth are removed. Timestamps are converted into date, year, and month fields, and each event is classified by magnitude and depth.
+
+Each event is also assigned an **event weight** used in the exposure score:
+
+-   **Magnitude weight** approximately doubles with each magnitude class (1, 2, 4, 8), reflecting the substantial increase in energy and potential impact at higher magnitudes.
+-   **Depth weight** is higher for shallow events (1.20) than for intermediate (1.00) or deep events (0.80), because shallow earthquakes generally produce stronger surface shaking.
+
+```{r clean-earthquakes}
+earthquakes_clean <- earthquakes_raw %>%
+  filter(
+    !is.na(magnitude),
+    !is.na(latitude),
+    !is.na(longitude),
+    !is.na(depth_km)
+  ) %>%
+  mutate(
+    event_date = as.Date(event_time_utc),
+    event_year = lubridate::year(event_time_utc),
+    event_month = lubridate::month(event_time_utc, label = TRUE, abbr = TRUE),
+    magnitude_category = case_when(
+      magnitude < 5.0 ~ "Light: 4.5-4.9",
+      magnitude < 6.0 ~ "Moderate: 5.0-5.9",
+      magnitude < 7.0 ~ "Strong: 6.0-6.9",
+      TRUE ~ "Major/Great: 7.0+"
+    ),
+    magnitude_category = factor(
+      magnitude_category,
+      levels = c(
+        "Light: 4.5-4.9",
+        "Moderate: 5.0-5.9",
+        "Strong: 6.0-6.9",
+        "Major/Great: 7.0+"
+      )
+    ),
+    depth_category = case_when(
+      depth_km < 70 ~ "Shallow: <70 km",
+      depth_km < 300 ~ "Intermediate: 70-299 km",
+      TRUE ~ "Deep: 300+ km"
+    ),
+    depth_category = factor(
+      depth_category,
+      levels = c("Shallow: <70 km", "Intermediate: 70-299 km", "Deep: 300+ km")
+    ),
+    magnitude_weight = case_when(
+      magnitude < 5.0 ~ 1,
+      magnitude < 6.0 ~ 2,
+      magnitude < 7.0 ~ 4,
+      TRUE ~ 8
+    ),
+    depth_weight = case_when(
+      depth_km < 70 ~ 1.20,
+      depth_km < 300 ~ 1.00,
+      TRUE ~ 0.80
+    ),
+    event_weight = magnitude_weight * depth_weight
+  )
+
+knitr::kable(
+  earthquakes_clean %>%
+    select(event_id, event_date, magnitude, magnitude_category, depth_km, depth_category, event_weight, place) %>%
+    head(10),
+  caption = "Cleaned earthquake records with magnitude and depth categories"
+)
+```
+
+## Spatial Join to Country Boundaries
+
+The USGS `place` field is free text and does not reliably identify a country. Event coordinates are therefore converted to spatial point features and assigned to countries with a point-in-polygon join against Natural Earth country boundaries.
+
+```{r spatial-country-join}
+world_countries <- rnaturalearth::ne_countries(scale = "medium", returnclass = "sf") %>%
+  sf::st_make_valid() %>%
+  select(
+    country = admin,
+    iso_a3,
+    continent,
+    geometry
+  )
+
+earthquake_points <- earthquakes_clean %>%
+  sf::st_as_sf(
+    coords = c("longitude", "latitude"),
+    crs = 4326,
+    remove = FALSE
+  )
+
+earthquakes_with_country <- sf::st_join(
+  earthquake_points,
+  world_countries,
+  join = sf::st_within,
+  left = TRUE
+) %>%
+  sf::st_drop_geometry()
+
+country_match_summary <- earthquakes_with_country %>%
+  summarise(
+    total_events = n(),
+    matched_to_country = sum(!is.na(iso_a3)),
+    unmatched_or_ocean_events = sum(is.na(iso_a3)),
+    matched_percent = matched_to_country / total_events
+  )
+
+knitr::kable(
+  country_match_summary,
+  digits = 3,
+  caption = "Summary of earthquake events matched to country boundaries"
+)
+```
+
+Some events occur offshore and fall outside any country boundary. These events remain in the global event-level descriptive analysis and maps, but they are excluded from the country-level population join because no country can be assigned reliably through the spatial boundary method.
+
+## Population Data Reshaping
+
+The World Bank dataset is stored in wide format, with one column per year. It is reshaped into tidy long format (one row per country-year), after which the most recent year with available data is selected. Regional and income-group aggregates (for example, "World" or "High income") are removed using the accompanying country metadata, so that only individual countries remain.
+
+```{r clean-population}
+population_long <- population_raw %>%
+  select(
+    country_name_wb = `Country Name`,
+    iso_a3 = `Country Code`,
+    indicator_name = `Indicator Name`,
+    indicator_code = `Indicator Code`,
+    matches("^\\d{4}$")
+  ) %>%
+  pivot_longer(
+    cols = matches("^\\d{4}$"),
+    names_to = "population_year",
+    values_to = "population"
+  ) %>%
+  mutate(
+    population_year = as.integer(population_year),
+    population = as.numeric(population)
+  )
+
+latest_population_year <- population_long %>%
+  filter(!is.na(population)) %>%
+  summarise(latest_year = max(population_year)) %>%
+  pull(latest_year)
+
+population_latest <- population_long %>%
+  filter(population_year == latest_population_year) %>%
+  filter(!is.na(population)) %>%
+  select(iso_a3, country_name_wb, population_year, population)
+
+country_metadata_clean <- country_metadata %>%
+  transmute(
+    iso_a3 = `Country Code`,
+    wb_region = Region,
+    income_group = IncomeGroup,
+    table_name = TableName
+  )
+
+population_latest <- population_latest %>%
+  left_join(country_metadata_clean, by = "iso_a3") %>%
+  filter(!is.na(wb_region), wb_region != "Aggregates")
+
+knitr::kable(
+  head(population_latest, 10),
+  caption = paste("Cleaned World Bank population data for latest available year:", latest_population_year)
+)
+```
+
+# Country-Level Analysis Dataset
+
+Matched earthquake events are aggregated by country and joined to population data by ISO-3 code. The following metrics are then derived:
+
+| Metric | Definition |
+|---------------------------|---------------------------------------------|
+| `earthquakes_per_million` | Event count divided by population (millions) |
+| `weighted_activity_per_million` | Sum of event weights divided by population (millions) |
+| `population_exposure_factor` | log~10~ of total population |
+| `raw_exposure_index` | Weighted seismic activity × population exposure factor |
+| `exposure_score_0_100` | Raw exposure index rescaled to a 0–100 range |
+
+A logarithmic population factor is used so that population increases the index without allowing the largest countries to dominate purely because of their size. Specifically, the raw index is calculated as weighted seismic activity multiplied by log base 10 of national population. The resulting 0–100 score is a relative ranking measure within this study dataset; it is not a probability of an earthquake or a validated estimate of human or economic loss.
+
+```{r country-level-dataset}
+earthquake_country_summary <- earthquakes_with_country %>%
+  filter(!is.na(iso_a3)) %>%
+  group_by(iso_a3, country, continent) %>%
+  summarise(
+    earthquake_count = n(),
+    avg_magnitude = mean(magnitude, na.rm = TRUE),
+    max_magnitude = max(magnitude, na.rm = TRUE),
+    avg_depth_km = mean(depth_km, na.rm = TRUE),
+    shallow_event_count = sum(depth_category == "Shallow: <70 km", na.rm = TRUE),
+    strong_or_major_count = sum(magnitude >= 6.0, na.rm = TRUE),
+    major_event_count = sum(magnitude >= 7.0, na.rm = TRUE),
+    weighted_seismic_activity = sum(event_weight, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+country_exposure <- earthquake_country_summary %>%
+  left_join(population_latest, by = "iso_a3") %>%
+  filter(!is.na(population), population > 0) %>%
+  mutate(
+    population_millions = population / 1000000,
+    earthquakes_per_million = earthquake_count / population_millions,
+    weighted_activity_per_million = weighted_seismic_activity / population_millions,
+    population_exposure_factor = log10(population),
+    raw_exposure_index = weighted_seismic_activity * population_exposure_factor,
+    exposure_score_0_100 = scales::rescale(raw_exposure_index, to = c(0, 100))
+  ) %>%
+  arrange(desc(exposure_score_0_100))
+
+knitr::kable(
+  country_exposure %>%
+    select(
+      country, continent, population_year, population_millions, earthquake_count,
+      max_magnitude, weighted_seismic_activity, earthquakes_per_million,
+      exposure_score_0_100
+    ) %>%
+    head(15),
+  digits = 2,
+  caption = "Top 15 countries by custom earthquake exposure score"
+)
+```
+
+The exposure score is a **relative analytical index**, not a measure of damage, casualties, or economic loss. It combines the sum of magnitude- and depth-weighted earthquake activity with the logarithm of national population, then rescales the result from 0 to 100 across the countries included in the analysis. Its purpose is to compare countries consistently using the available data.
+
+# Exploratory Data Analysis
+
+## Overall Summary
+
+```{r overall-summary}
+overall_summary <- earthquakes_clean %>%
+  summarise(
+    study_start = min(event_date),
+    study_end = max(event_date),
+    total_events = n(),
+    average_magnitude = mean(magnitude),
+    median_magnitude = median(magnitude),
+    maximum_magnitude = max(magnitude),
+    average_depth_km = mean(depth_km),
+    median_depth_km = median(depth_km)
+  )
+
+knitr::kable(
+  overall_summary,
+  digits = 2,
+  caption = "Overall earthquake summary for the study period"
+)
+```
+
+## Events by Magnitude Category
+
+```{r magnitude-category-summary}
+magnitude_category_summary <- earthquakes_clean %>%
+  count(magnitude_category, name = "event_count") %>%
+  mutate(percent = event_count / sum(event_count))
+
+knitr::kable(
+  magnitude_category_summary,
+  digits = 3,
+  caption = "Earthquake count by magnitude category"
+)
+```
+
+# Descriptive Visualizations
+
+## Magnitude Distribution
+
+```{r magnitude-distribution-plot, fig.width=8, fig.height=5}
+ggplot(earthquakes_clean, aes(x = magnitude)) +
+  geom_histogram(
+    binwidth = 0.1,
+    boundary = 0,
+    fill = "#A6CEE3",
+    color = "white",
+    alpha = 0.85
+  ) +
+  labs(
+    title = "Distribution of Earthquake Magnitudes",
+    subtitle = paste0(
+      "USGS earthquakes from ", study_start,
+      " to ", study_end,
+      ", magnitude ", minimum_magnitude, "+"
+    ),
+    x = "Magnitude",
+    y = "Number of Earthquakes"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 16),
+    plot.subtitle = element_text(color = "gray40"),
+    panel.grid.minor = element_blank()
+  )
+```
+
+The distribution is strongly right-skewed: most events cluster near the lower bound of the selected range, and frequency declines sharply as magnitude increases. This pattern is consistent with the well-established Gutenberg–Richter relationship and serves as a validation check on the acquired data.
+
+## Events by Magnitude Category
+
+```{r magnitude-category-plot, fig.width=8, fig.height=5}
+ggplot(magnitude_category_summary, aes(x = magnitude_category, y = event_count)) +
+  geom_col(
+    fill = "#A6CEE3",
+    color = "white",
+    alpha = 0.85,
+    width = 0.7
+  ) +
+  geom_text(
+    aes(label = event_count),
+    vjust = -0.4,
+    size = 3.5,
+    color = "gray30",
+    fontface = "bold"
+  ) +
+  labs(
+    title = "Earthquake Events by Magnitude Category",
+    x = "Magnitude Category",
+    y = "Number of Earthquakes"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 16),
+    axis.text.x = element_text(angle = 25, hjust = 1),
+    panel.grid.minor = element_blank()
+  ) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.12))
+  )
+```
+
+## Magnitude and Depth
+
+```{r magnitude-depth-scatter, fig.width=8, fig.height=5}
+ggplot(earthquakes_clean, aes(x = depth_km, y = magnitude)) +
+  geom_point(alpha = 0.45) +
+  geom_smooth(method = "lm", se = FALSE) +
+  labs(
+    title = "Relationship Between Earthquake Depth and Magnitude",
+    x = "Depth (km)",
+    y = "Magnitude"
+  ) +
+  theme_minimal()
+```
+
+This scatterplot examines whether event magnitude varies systematically with depth. The fitted linear trend provides a simple visual check before the formal statistical analysis.
+
+## Top Countries by Event Count
+
+```{r top-countries-count-plot, fig.width=9, fig.height=6}
+top_countries_by_count <- country_exposure %>%
+  slice_max(earthquake_count, n = 15) %>%
+  mutate(country = fct_reorder(country, earthquake_count))
+
+ggplot(top_countries_by_count, aes(x = earthquake_count, y = country)) +
+  geom_col(
+    fill = "#A6CEE3",
+    color = "white",
+    alpha = 0.85,
+    width = 0.7
+  ) +
+  geom_text(
+    aes(label = earthquake_count),
+    hjust = -0.2,
+    size = 3.2,
+    color = "gray30",
+    fontface = "bold"
+  ) +
+  labs(
+    title = "Top Countries by Earthquake Event Count",
+    subtitle = "Events assigned to countries via spatial join with country boundaries",
+    x = "Number of Earthquakes",
+    y = "Country"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 16),
+    plot.subtitle = element_text(color = "gray40"),
+    panel.grid.minor = element_blank()
+  ) +
+  scale_x_continuous(
+    expand = expansion(mult = c(0, 0.12))
+  )
+```
+
+This ranking reflects seismic frequency only and does not yet account for population exposure. It serves as the baseline against which the exposure-based rankings are compared.
+
+# Exposure and Population-Adjusted Visualizations
+
+## Top Countries by Exposure Score
+
+```{r top-exposure-score-plot, fig.width=9, fig.height=6}
+top_countries_by_exposure <- country_exposure %>%
+  slice_max(exposure_score_0_100, n = 15) %>%
+  mutate(country = fct_reorder(country, exposure_score_0_100))
+
+ggplot(top_countries_by_exposure, aes(x = exposure_score_0_100, y = country)) +
+  geom_col(
+    fill = "#A6CEE3",
+    color = "white",
+    alpha = 0.85,
+    width = 0.7
+  ) +
+  geom_text(
+    aes(label = round(exposure_score_0_100, 1)),
+    hjust = -0.2,
+    size = 3.2,
+    color = "gray30",
+    fontface = "bold"
+  ) +
+  labs(
+    title = "Top Countries by Earthquake Exposure Score",
+    subtitle = "Score combines weighted seismic activity with a population exposure factor",
+    x = "Exposure Score (0-100)",
+    y = "Country"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 16),
+    plot.subtitle = element_text(color = "gray40"),
+    panel.grid.minor = element_blank()
+  ) +
+  scale_x_continuous(
+    expand = expansion(mult = c(0, 0.12))
+  )
+```
+
+This chart is the primary evidence for the project's conclusion. Because it ranks countries on seismic intensity, event depth, and population together, it highlights countries whose exposure is understated by event counts alone.
+
+## Population and Weighted Seismic Activity
+
+```{r population-seismic-scatter, fig.width=8, fig.height=5}
+country_exposure %>%
+  filter(earthquake_count >= 3) %>%
+  ggplot(aes(x = population_millions, y = weighted_seismic_activity)) +
+  geom_point(aes(size = exposure_score_0_100), alpha = 0.65) +
+  geom_smooth(method = "lm", se = FALSE) +
+  scale_x_log10(labels = scales::comma) +
+  labs(
+    title = "Population Size and Weighted Seismic Activity",
+    subtitle = "Countries with three or more matched events",
+    x = "Population in Millions (log scale)",
+    y = "Weighted Seismic Activity",
+    size = "Exposure Score"
+  ) +
+  theme_minimal()
+```
+
+The scatterplot shows how population size and weighted seismic activity jointly determine the exposure score. Countries in the upper-right region, with both high activity and large populations, receive the highest scores, which explains why the exposure ranking diverges from the event-count ranking.
+
+## Earthquakes per Million People
+
+```{r earthquakes-per-million-plot, fig.width=9, fig.height=6}
+top_per_million <- country_exposure %>%
+  filter(population_millions >= 1) %>%
+  slice_max(earthquakes_per_million, n = 15) %>%
+  mutate(country = fct_reorder(country, earthquakes_per_million))
+
+ggplot(top_per_million, aes(x = earthquakes_per_million, y = country)) +
+  geom_col(
+    fill = "#A6CEE3",
+    color = "white",
+    alpha = 0.85,
+    width = 0.7
+  ) +
+  geom_text(
+    aes(label = round(earthquakes_per_million, 2)),
+    hjust = -0.2,
+    size = 3.2,
+    color = "gray30",
+    fontface = "bold"
+  ) +
+  labs(
+    title = "Top Countries by Earthquakes per Million People",
+    subtitle = "Population-adjusted rate; countries with at least 1 million people",
+    x = "Earthquakes per Million People",
+    y = "Country"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 16),
+    plot.subtitle = element_text(color = "gray40"),
+    panel.grid.minor = element_blank()
+  ) +
+  scale_x_continuous(
+    expand = expansion(mult = c(0, 0.15))
+  )
+```
+
+The per-capita view favors smaller countries with frequent seismic activity. A minimum population of one million is applied to prevent very small territories from producing unstable, inflated rates.
+
+# Geospatial Mapping Extension
+
+The project includes two geospatial visualizations. The static map provides a dependable view of global earthquake locations in the rendered report. The interactive `leaflet` map lets readers explore individual events; each marker displays the event's magnitude, depth, date, location description, and matched country where available.
+
+```{r prepare-map-data}
+leaflet_data <- earthquakes_with_country %>%
+  filter(!is.na(latitude), !is.na(longitude)) %>%
+  mutate(
+    popup_text = paste0(
+      "<strong>Magnitude:</strong> ", round(magnitude, 1), "<br>",
+      "<strong>Depth:</strong> ", round(depth_km, 1), " km<br>",
+      "<strong>Date:</strong> ", event_date, "<br>",
+      "<strong>Place:</strong> ", htmltools::htmlEscape(place), "<br>",
+      "<strong>Country:</strong> ",
+      ifelse(is.na(country), "Offshore/Unmatched", htmltools::htmlEscape(country))
+    )
+  )
+```
+
+## Static Map
+
+```{r static-map, fig.width=10, fig.height=5.5}
+world_map <- rnaturalearth::ne_countries(scale = "medium", returnclass = "sf")
+
+ggplot() +
+  geom_sf(data = world_map, fill = "gray95", color = "gray70", linewidth = 0.2) +
+  geom_point(
+    data = leaflet_data,
+    aes(x = longitude, y = latitude, size = magnitude),
+    alpha = 0.45
+  ) +
+  scale_size_continuous(range = c(1, 5)) +
+  coord_sf(expand = FALSE) +
+  labs(
+    title = "Global Earthquake Locations",
+    subtitle = paste0("USGS earthquakes from ", study_start, " to ", study_end, ", magnitude ", minimum_magnitude, "+"),
+    x = "Longitude",
+    y = "Latitude",
+    size = "Magnitude"
+  ) +
+  theme_minimal()
+```
+
+## Interactive Map
+
+```{r interactive-map}
+leaflet(leaflet_data, height = 600) %>%
+  addProviderTiles(providers$Esri.WorldGrayCanvas) %>%
+  addCircleMarkers(
+    lng = ~longitude,
+    lat = ~latitude,
+    radius = ~scales::rescale(magnitude, to = c(3, 9)),
+    stroke = FALSE,
+    fillOpacity = 0.55,
+    popup = ~popup_text,
+    label = ~paste0("M", round(magnitude, 1), " - ", place)
+  ) %>%
+  addLegend(
+    position = "bottomright",
+    title = "Earthquakes M4.5+",
+    labels = c("Circle size increases with magnitude"),
+    colors = "gray40"
+  )
+```
+
+Both maps show that seismic activity is highly concentrated rather than evenly distributed. Most events follow tectonic plate boundaries, most notably the Pacific "Ring of Fire." This spatial clustering explains why a relatively small number of countries account for most of the matched events.
+
+# Statistical Analysis
+
+## Correlation Analysis
+
+Pearson correlations are computed among population size, event frequency, weighted seismic activity, the per-capita rate, and the exposure score. The aim is to identify which inputs most strongly drive the exposure score.
+
+```{r correlation-analysis}
+correlation_data <- country_exposure %>%
+  select(
+    population_millions,
+    earthquake_count,
+    avg_magnitude,
+    max_magnitude,
+    avg_depth_km,
+    weighted_seismic_activity,
+    earthquakes_per_million,
+    exposure_score_0_100
+  )
+
+correlation_results <- tibble(
+  comparison = c(
+    "Population vs Earthquake Count",
+    "Population vs Weighted Seismic Activity",
+    "Earthquake Count vs Exposure Score",
+    "Weighted Seismic Activity vs Exposure Score",
+    "Earthquakes per Million vs Exposure Score"
+  ),
+  correlation = c(
+    cor(correlation_data$population_millions, correlation_data$earthquake_count, use = "complete.obs"),
+    cor(correlation_data$population_millions, correlation_data$weighted_seismic_activity, use = "complete.obs"),
+    cor(correlation_data$earthquake_count, correlation_data$exposure_score_0_100, use = "complete.obs"),
+    cor(correlation_data$weighted_seismic_activity, correlation_data$exposure_score_0_100, use = "complete.obs"),
+    cor(correlation_data$earthquakes_per_million, correlation_data$exposure_score_0_100, use = "complete.obs")
+  )
+)
+
+knitr::kable(
+  correlation_results,
+  digits = 3,
+  caption = "Correlation analysis for earthquake exposure variables"
+)
+```
+
+These correlations show whether the exposure score aligns more closely with raw event frequency, weighted seismic intensity, per-capita rates, or population size, and therefore what the score is actually measuring.
+
+## Regression Model
+
+A linear regression model examines how population size, event frequency, average magnitude, and average depth relate to the exposure index. The response variable is log-transformed (`log1p`) because the raw exposure index is strongly right-skewed. Only countries with at least two matched events are included.
+
+```{r regression-model}
+regression_data <- country_exposure %>%
+  filter(
+    earthquake_count >= 2,
+    population > 0,
+    raw_exposure_index > 0
+  ) %>%
+  mutate(
+    log_exposure_index = log1p(raw_exposure_index),
+    log_population = log10(population)
+  )
+
+exposure_model <- lm(
+  log_exposure_index ~ log_population + earthquake_count + avg_magnitude + avg_depth_km,
+  data = regression_data
+)
+
+model_summary <- broom::tidy(exposure_model)
+model_fit <- broom::glance(exposure_model)
+
+knitr::kable(
+  model_summary,
+  digits = 4,
+  caption = "Regression model coefficients for log exposure index"
+)
+
+knitr::kable(
+  model_fit %>% select(r.squared, adj.r.squared, sigma, statistic, p.value, df, nobs),
+  digits = 4,
+  caption = "Regression model fit statistics"
+)
+```
+
+Because the exposure index is constructed from the same underlying inputs, a high R² is expected. This regression is therefore descriptive rather than an independent validation of the index, and it does not establish causal relationships. The coefficients describe conditional associations within the constructed index; their magnitudes should not be interpreted as directly comparable measures of importance because the predictors use different units and may be correlated.
+
+## Event-Count Ranking vs. Exposure Ranking
+
+To test directly whether the exposure perspective changes interpretation, each country's rank by event count is compared with its rank by exposure score.
+
+```{r ranking-comparison}
+ranking_comparison <- country_exposure %>%
+  mutate(
+    count_rank = min_rank(desc(earthquake_count)),
+    exposure_rank = min_rank(desc(exposure_score_0_100)),
+    rank_change = count_rank - exposure_rank
+  ) %>%
+  arrange(exposure_rank) %>%
+  select(
+    country,
+    continent,
+    population_millions,
+    earthquake_count,
+    count_rank,
+    exposure_score_0_100,
+    exposure_rank,
+    rank_change
+  )
+
+knitr::kable(
+  ranking_comparison %>% head(20),
+  digits = 2,
+  caption = "Comparison of earthquake count ranking and exposure score ranking"
+)
+```
+
+A **positive** rank change indicates that a country ranks higher under the exposure score than under event count; a **negative** value indicates the opposite. Large shifts in either direction identify countries whose risk profile depends most on the metric chosen.
+
+# Key Findings
+
+```{r main-findings-values}
+top_count_country <- country_exposure %>%
+  slice_max(earthquake_count, n = 1, with_ties = FALSE)
+
+top_exposure_country <- country_exposure %>%
+  slice_max(exposure_score_0_100, n = 1, with_ties = FALSE)
+
+top_per_million_country <- country_exposure %>%
+  filter(population_millions >= 1) %>%
+  slice_max(earthquakes_per_million, n = 1, with_ties = FALSE)
+
+summary_findings <- tibble(
+  finding = c(
+    "Highest earthquake count",
+    "Highest custom exposure score",
+    "Highest earthquakes per million people (countries with at least 1 million people)"
+  ),
+  country = c(
+    top_count_country$country,
+    top_exposure_country$country,
+    top_per_million_country$country
+  ),
+  value = c(
+    round(top_count_country$earthquake_count, 2),
+    round(top_exposure_country$exposure_score_0_100, 2),
+    round(top_per_million_country$earthquakes_per_million, 2)
+  )
+)
+
+knitr::kable(
+  summary_findings,
+  caption = "Summary of key country-level findings"
+)
+```
+
+```{r dynamic-findings-text, results='asis'}
+cat(paste0(
+  "During the study period, **", top_count_country$country, "** recorded the highest number of earthquakes, ",
+  "with ", top_count_country$earthquake_count, " matched events. ",
+  "**", top_exposure_country$country, "** received the highest custom exposure score (",
+  round(top_exposure_country$exposure_score_0_100, 2), "). ",
+  "Among countries with at least one million people, **", top_per_million_country$country,
+  "** had the highest population-adjusted rate, at ",
+  round(top_per_million_country$earthquakes_per_million, 2), " earthquakes per million people. ",
+  "These differences show that the choice of metric materially affects which countries appear most at risk."
+))
+```
+
+Overall, the analysis shows that the interpretation of earthquake risk depends substantially on the metric used. The countries with the most frequent earthquakes are not consistently the countries with the highest per-capita rates or the highest exposure scores. This result supports the project's premise that earthquake risk should be assessed beyond magnitude and event count alone.
+
+# Challenges and Solutions
+
+**Assigning earthquakes to countries.** The USGS `place` field is a free-text description (for example, "45 km SW of a named town") rather than a standardized country identifier, and many events occur offshore or near island chains. This was resolved with a spatial point-in-polygon join against Natural Earth country boundaries. Events falling outside all boundaries were classified as offshore/unmatched and excluded from the population join.
+
+**Preparing the World Bank file.** The raw CSV contains metadata rows above the data table and stores each year as a separate column. It also mixes individual countries with regional and income-group aggregates. These issues were addressed by skipping the metadata rows, reshaping the data from wide to long format, selecting the most recent available year, and filtering out aggregates using the country metadata file.
+
+## Limitations
+
+-   **Coarse exposure measure.** National population is a broad proxy for exposure. It does not capture how many people live near each epicenter, and large countries with seismically active regions far from population centers may be overstated. A more precise approach would use gridded population data (for example, WorldPop or GPW) to estimate the population within a defined radius of each event.
+-   **Index, not impact.** The exposure score is an analytical index, not a measure of damage, casualties, or economic loss. Actual impact also depends on building codes and construction quality, emergency preparedness, local soil conditions, time of day, secondary hazards such as tsunamis and landslides, and distance to population centers.
+-   **Subjective weighting.** The magnitude and depth weights are reasoned assumptions rather than empirically calibrated values. Different weighting schemes could produce different rankings, and a sensitivity analysis would strengthen the results.
+-   **Offshore events.** Offshore earthquakes, which matter especially for tsunami risk, are largely excluded from the country-level analysis because they fall outside country boundaries.
+-   **Single-year window.** One year of data captures a snapshot of seismic activity. Rankings may vary considerably from year to year, particularly for countries whose totals are driven by a single large sequence of events.
+
+# Conclusion
+
+This project demonstrates that earthquake risk is better understood when seismic hazard is analyzed alongside population exposure. By integrating USGS earthquake records with World Bank population data, the analysis compares countries on four complementary measures: raw event counts, population-adjusted rates, weighted seismic activity, and a custom exposure score.
+
+The results show that the assessment of risk shifts depending on whether population is considered. A country with frequent earthquakes may rank lower once population is included, while a populous country with fewer but stronger or shallower events may rank considerably higher. These findings support the project's central conclusion: population exposure provides essential context for earthquake risk analysis, and relying on magnitude or event frequency alone can give an incomplete picture.
+
+# Reproducibility
+
+The analysis is designed to be reproducible, subject to the continued availability of the external USGS API, World Bank files, and R package versions:
+
+-   Earthquake data are retrieved programmatically from the public USGS API.
+-   World Bank population files are version-controlled in the project's GitHub repository and loaded through raw GitHub URLs.
+-   No local file paths (such as OneDrive, Desktop, or Downloads) are referenced.
+-   All acquisition, cleaning, transformation, analysis, and visualization steps are contained in this Quarto document.
+
+# References
+
+-   U.S. Geological Survey. *Earthquake Catalog API (FDSN Event Web Service)*. <https://earthquake.usgs.gov/fdsnws/event/1/>
+-   World Bank. *Population, total (SP.POP.TOTL)*. World Development Indicators. <https://data.worldbank.org/indicator/SP.POP.TOTL>
+-   Natural Earth. *Admin 0 – Countries* boundary data, accessed through the `rnaturalearth` R package. <https://www.naturalearthdata.com/>
+-   R packages: `tidyverse`, `jsonlite`, `lubridate`, `scales`, `sf`, `rnaturalearth`, `leaflet`, `broom`, `knitr`, `htmltools`, and `viridis`.
