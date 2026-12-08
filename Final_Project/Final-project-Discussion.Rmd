@@ -1,0 +1,16 @@
+---
+title: "Analyzing Earthquake Activity and Population Exposure Across the World"
+author: "Bikash Bhowmik"
+date: "Nov 26, 2026"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+Bikash Bhowmik posted Nov 26, 2026 5:21 PM•215 Words
+
+For my Data-607 final project, I plan to analyze earthquake activity and population exposure across different countries and regions to better understand how seismic activity relates to potential human exposure. The motivation for this project is that earthquake risk should not be evaluated based on magnitude or the number of events alone, because the potential impact of an earthquake also depends on the population living in affected areas. A moderate earthquake near a densely populated region may expose more people than a stronger earthquake in a remote location. I plan to collect earthquake event data from the United States Geological Survey (USGS) Earthquake Catalog API and population data from the World Bank's Population. Total (SP.POP.TOTL) dataset. Using R, I will clean, transform, and combine these datasets to examine earthquake frequency, magnitude, depth, and population exposure across countries. I will use descriptive statistics, data visualizations, correlation analysis, and regression modeling to identify patterns and compare countries based on earthquake activity and population adjusted measures. As an additional feature beyond the standard course requirements, I plan to incorporate geospatial analysis and interactive mapping to visualize earthquake locations and explore geographic patterns. My goal is to develop a broader understanding of earthquake exposure by examining both seismic activity and population characteristics rather than relying on earthquake magnitude alone.
+
